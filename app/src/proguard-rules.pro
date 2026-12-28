@@ -1,3 +1,0 @@
--repackageclasses ''
--allowaccessmodification
--optimizationpasses 5
