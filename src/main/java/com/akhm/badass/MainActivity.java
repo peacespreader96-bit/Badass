@@ -25,7 +25,9 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
+import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ServiceWorkerClient;
@@ -37,6 +39,7 @@ import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -49,9 +52,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayInputStream;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Locale;
-import java.util.Map;
 
 public final class MainActivity extends Activity {
 
@@ -68,23 +69,17 @@ public final class MainActivity extends Activity {
             "posthog.com", "sentry.io", "datadoghq.com", "clarity.ms"
     };
 
-    // Realistic Android device profiles: {model, androidVer, chromeMajor, gpu, width, height, dpr, cores, memGb}
+    // {model, androidVer, chromeMajor, gpuVendor, gpuRenderer, width, height, dpr, cores, memGb}
     private static final String[][] PROFILES = {
-            {"Pixel 8", "14", "131", "Adreno (TM) 740", "412", "915", "2.625", "8", "8"},
-            {"SM-S921B", "14", "132", "Adreno (TM) 750", "360", "780", "3", "8", "8"},
-            {"CPH2581", "14", "130", "Adreno (TM) 750", "412", "919", "3.5", "8", "12"},
-            {"Pixel 7a", "13", "129", "Mali-G710 MC10", "412", "915", "2.625", "8", "8"},
-            {"SM-A556B", "14", "131", "Xclipse 530", "384", "854", "2.8125", "8", "8"},
-            {"2311DRK48G", "14", "132", "Mali-G615 MC6", "393", "873", "2.75", "8", "8"},
-            {"A065", "14", "130", "Adreno (TM) 730", "412", "915", "2.625", "8", "8"},
-            {"XT2403-2", "15", "133", "Adreno (TM) 735", "412", "915", "2.625", "8", "12"}
+            {"Pixel 8", "14", "159", "ARM", "Mali-G715", "412", "915", "2.625", "8", "8"},
+            {"SM-S921B", "14", "160", "Qualcomm", "Adreno (TM) 750", "360", "780", "3", "8", "8"},
+            {"CPH2581", "14", "159", "Qualcomm", "Adreno (TM) 750", "412", "919", "3.5", "8", "12"},
+            {"Pixel 7a", "13", "159", "ARM", "Mali-G710 MC10", "412", "915", "2.625", "8", "8"},
+            {"SM-A556B", "14", "160", "Samsung Electronics Co., Ltd.", "Xclipse 530", "384", "854", "2.8125", "8", "8"},
+            {"2311DRK48G", "14", "160", "ARM", "Mali-G615 MC6", "393", "873", "2.75", "8", "8"},
+            {"A065", "14", "159", "Qualcomm", "Adreno (TM) 730", "412", "915", "2.625", "8", "8"},
+            {"XT2403-2", "15", "160", "Qualcomm", "Adreno (TM) 735", "412", "915", "2.625", "8", "12"}
     };
-
-    private static final Map<String, String> EMPTY_HEADERS = new HashMap<>(2);
-    static {
-        EMPTY_HEADERS.put("Access-Control-Allow-Origin", "*");
-        EMPTY_HEADERS.put("Cache-Control", "no-store");
-    }
 
     private static final SecureRandom RNG = new SecureRandom();
     private static volatile boolean swConfigured;
@@ -223,15 +218,22 @@ public final class MainActivity extends Activity {
                 .apply();
 
         if (notifyAndReload) {
+            CookieManager cm = CookieManager.getInstance();
+            cm.removeAllCookies(null);
+            cm.flush();
+            WebStorage.getInstance().deleteAllData();
+            renderCrashCount = 0;
+
             String[] p = PROFILES[profileIdx];
             Toast.makeText(this, p[0] + " · Android " + p[1] + " · #" + noiseSeed, Toast.LENGTH_SHORT).show();
-            if (webView != null) {
+            if (webView == null) {
+                mountWebView(HOME_URL);
+            } else {
+                webView.clearCache(true);
+                webView.clearHistory();
+                webView.clearFormData();
                 webView.getSettings().setUserAgentString(buildUserAgent());
-                if (isAllowedMainFrame(webView.getUrl())) {
-                    webView.reload();
-                } else {
-                    webView.loadUrl(HOME_URL);
-                }
+                webView.loadUrl(HOME_URL);
             }
         }
     }
@@ -245,28 +247,31 @@ public final class MainActivity extends Activity {
 
     private String buildSpoofScript() {
         String[] p = PROFILES[profileIdx];
-        return "(function(){try{"
-                + "var d=Object.defineProperty,n=navigator,s=screen;"
-                + "d(n,'hardwareConcurrency',{get:function(){return " + p[7] + ";}});"
-                + "d(n,'deviceMemory',{get:function(){return " + p[8] + ";}});"
-                + "d(n,'platform',{get:function(){return 'Linux armv8l';}});"
-                + "d(n,'maxTouchPoints',{get:function(){return 5;}});"
-                + "d(s,'width',{get:function(){return " + p[4] + ";}});"
-                + "d(s,'height',{get:function(){return " + p[5] + ";}});"
-                + "d(s,'availWidth',{get:function(){return " + p[4] + ";}});"
-                + "d(s,'availHeight',{get:function(){return " + p[5] + ";}});"
-                + "d(window,'devicePixelRatio',{get:function(){return " + p[6] + ";}});"
-                + "if(window.WebGLRenderingContext){"
-                + "var gp=WebGLRenderingContext.prototype.getParameter;"
-                + "WebGLRenderingContext.prototype.getParameter=function(k){"
-                + "if(k===37445)return 'Qualcomm';"
-                + "if(k===37446)return '" + p[3] + "';"
+        int delta = 1 + (noiseSeed % 7);
+        return "(function(){if(window.__s)return;window.__s=1;try{"
+                + "var d=Object.defineProperty,np=Navigator.prototype,sp=Screen.prototype;"
+                + "d(np,'hardwareConcurrency',{configurable:true,get:function(){return " + p[8] + ";}});"
+                + "d(np,'deviceMemory',{configurable:true,get:function(){return " + p[9] + ";}});"
+                + "d(np,'platform',{configurable:true,get:function(){return 'Linux armv8l';}});"
+                + "d(np,'maxTouchPoints',{configurable:true,get:function(){return 5;}});"
+                + "d(sp,'width',{configurable:true,get:function(){return " + p[5] + ";}});"
+                + "d(sp,'height',{configurable:true,get:function(){return " + p[6] + ";}});"
+                + "d(sp,'availWidth',{configurable:true,get:function(){return " + p[5] + ";}});"
+                + "d(sp,'availHeight',{configurable:true,get:function(){return " + p[6] + ";}});"
+                + "d(window,'devicePixelRatio',{configurable:true,get:function(){return " + p[7] + ";}});"
+                + "function hw(C){if(!C)return;var gp=C.prototype.getParameter;"
+                + "C.prototype.getParameter=function(k){"
+                + "if(k===37445)return '" + p[3] + "';"
+                + "if(k===37446)return '" + p[4] + "';"
                 + "return gp.call(this,k);};}"
+                + "hw(window.WebGLRenderingContext);hw(window.WebGL2RenderingContext);"
                 + "var o=HTMLCanvasElement.prototype.toDataURL;"
                 + "HTMLCanvasElement.prototype.toDataURL=function(){"
-                + "try{var c=this.getContext('2d');if(c&&this.width>0&&this.height>0){"
-                + "var img=c.getImageData(0,0,1,1);img.data[0]=(img.data[0]+(" + (noiseSeed & 7) + "))&255;"
-                + "c.putImageData(img,0,0);}}catch(e){}"
+                + "try{if(this.width>0&&this.height>0){"
+                + "var t=document.createElement('canvas');t.width=this.width;t.height=this.height;"
+                + "var c=t.getContext('2d');if(c){c.drawImage(this,0,0);"
+                + "var i=c.getImageData(0,0,1,1);i.data[0]=(i.data[0]+" + delta + ")&255;"
+                + "c.putImageData(i,0,0);return o.apply(t,arguments);}}}catch(e){}"
                 + "return o.apply(this,arguments);};"
                 + "}catch(e){}})();";
     }
@@ -348,6 +353,10 @@ public final class MainActivity extends Activity {
         s.setSupportMultipleWindows(false);
         s.setUserAgentString(buildUserAgent());
 
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(wv, false);
+
         configureServiceWorker();
 
         wv.setWebViewClient(new WebViewClient() {
@@ -368,7 +377,7 @@ public final class MainActivity extends Activity {
                         view.loadUrl(HOME_URL);
                     } else {
                         mainFrameFailed = true;
-                        runOnUiThread(() -> offlineOverlay.setVisibility(View.VISIBLE));
+                        offlineOverlay.setVisibility(View.VISIBLE);
                     }
                     return;
                 }
@@ -386,31 +395,29 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame() && isAllowedMainFrame(req.getUrl())) {
+                if (req.isForMainFrame()
+                        && isAllowedMainFrame(req.getUrl())
+                        && isOfflineError(err.getErrorCode())) {
                     mainFrameFailed = true;
-                    runOnUiThread(() -> offlineOverlay.setVisibility(View.VISIBLE));
+                    offlineOverlay.setVisibility(View.VISIBLE);
                 }
             }
 
             @Override
             public void onPageFinished(WebView view, String u) {
-                boolean canGoBack = view.canGoBack();
-                runOnUiThread(() -> updateBackHandler(canGoBack));
+                updateBackHandler(view.canGoBack());
                 if (!mainFrameFailed && u != null && !"about:blank".equals(u) && isAllowedMainFrame(u)) {
                     blockedRedirects = 0;
                     view.evaluateJavascript(buildSpoofScript(), null);
-                    runOnUiThread(() -> {
-                        renderCrashCount = 0;
-                        lastAllowedUrl = u;
-                        offlineOverlay.setVisibility(View.GONE);
-                    });
+                    renderCrashCount = 0;
+                    lastAllowedUrl = u;
+                    offlineOverlay.setVisibility(View.GONE);
                 }
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String u, boolean isReload) {
-                boolean canGoBack = view.canGoBack();
-                runOnUiThread(() -> updateBackHandler(canGoBack));
+                updateBackHandler(view.canGoBack());
             }
 
             @Override
@@ -469,11 +476,18 @@ public final class MainActivity extends Activity {
         String[] rawTypes = params.getAcceptTypes();
         ArrayList<String> valid = new ArrayList<>();
         if (rawTypes != null) {
+            MimeTypeMap map = MimeTypeMap.getSingleton();
             for (String t : rawTypes) {
                 if (t == null) continue;
                 String trimmed = t.trim();
-                if (trimmed.indexOf('/') >= 0 && !valid.contains(trimmed)) {
-                    valid.add(trimmed);
+                String mime = null;
+                if (trimmed.indexOf('/') >= 0) {
+                    mime = trimmed;
+                } else if (trimmed.startsWith(".") && trimmed.length() > 1) {
+                    mime = map.getMimeTypeFromExtension(trimmed.substring(1).toLowerCase(Locale.ROOT));
+                }
+                if (mime != null && !valid.contains(mime)) {
+                    valid.add(mime);
                 }
             }
         }
@@ -482,7 +496,9 @@ public final class MainActivity extends Activity {
         try {
             intent = params.createIntent();
             if (multi) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            if (valid.size() > 1) {
+            if (valid.size() == 1) {
+                intent.setType(valid.get(0));
+            } else if (valid.size() > 1) {
                 intent.setType("*/*");
                 intent.putExtra(Intent.EXTRA_MIME_TYPES, valid.toArray(new String[0]));
             }
@@ -519,14 +535,17 @@ public final class MainActivity extends Activity {
         bg.setCornerRadius(dp(2));
         pill.setBackground(bg);
         pill.setAlpha(0.55f);
-        pill.setLayoutParams(new FrameLayout.LayoutParams(dp(40), dp(4), Gravity.CENTER));
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                dp(40), dp(4), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        plp.topMargin = dp(8);
+        pill.setLayoutParams(plp);
 
         FrameLayout f = new FrameLayout(this);
         f.setContentDescription("Menu");
         f.setClickable(true);
         f.setFocusable(true);
         f.setLayoutParams(new FrameLayout.LayoutParams(
-                dp(88), dp(28), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+                dp(88), dp(48), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         f.addView(pill);
         f.setOnClickListener(v -> showToolbar());
         return f;
@@ -543,7 +562,7 @@ public final class MainActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackground(bg);
         bar.setVisibility(View.GONE);
-        bar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        bar.setPadding(dp(4), 0, dp(4), 0);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -553,6 +572,7 @@ public final class MainActivity extends Activity {
 
         bar.addView(makeBtn("Home", false, () -> {
             offlineOverlay.setVisibility(View.GONE);
+            renderCrashCount = 0;
             if (webView != null) webView.loadUrl(HOME_URL);
             else mountWebView(HOME_URL);
             scheduleHideToolbar();
@@ -597,7 +617,9 @@ public final class MainActivity extends Activity {
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(14), dp(10), dp(14), dp(10));
+        tv.setMinHeight(dp(48));
+        tv.setMinWidth(dp(48));
+        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
         tv.setClickable(true);
         tv.setFocusable(true);
         tv.setOnClickListener(v -> action.run());
@@ -626,11 +648,13 @@ public final class MainActivity extends Activity {
         retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         retry.setTypeface(Typeface.DEFAULT_BOLD);
         retry.setGravity(Gravity.CENTER);
+        retry.setMinHeight(dp(48));
+        retry.setMinWidth(dp(48));
         GradientDrawable rbg = new GradientDrawable();
         rbg.setColor(Color.WHITE);
         rbg.setCornerRadius(dp(6));
         retry.setBackground(rbg);
-        retry.setPadding(dp(24), dp(10), dp(24), dp(10));
+        retry.setPadding(dp(24), dp(12), dp(24), dp(12));
         retry.setClickable(true);
         retry.setFocusable(true);
         retry.setOnClickListener(v -> {
@@ -704,8 +728,8 @@ public final class MainActivity extends Activity {
     }
 
     private int dp(int v) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
     private static void configureServiceWorker() {
@@ -722,6 +746,22 @@ public final class MainActivity extends Activity {
                 swConfigured = true;
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static boolean isOfflineError(int code) {
+        switch (code) {
+            case WebViewClient.ERROR_HOST_LOOKUP:
+            case WebViewClient.ERROR_CONNECT:
+            case WebViewClient.ERROR_TIMEOUT:
+            case WebViewClient.ERROR_IO:
+            case WebViewClient.ERROR_PROXY_AUTHENTICATION:
+            case WebViewClient.ERROR_FAILED_SSL_HANDSHAKE:
+            case WebViewClient.ERROR_REDIRECT_LOOP:
+            case WebViewClient.ERROR_TOO_MANY_REQUESTS:
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -777,7 +817,7 @@ public final class MainActivity extends Activity {
 
     private static WebResourceResponse emptyResponse() {
         return new WebResourceResponse(
-                "text/plain", "utf-8", 200, "OK", EMPTY_HEADERS, new ByteArrayInputStream(new byte[0]));
+                null, null, 204, "No Content", null, new ByteArrayInputStream(new byte[0]));
     }
 
     private static WebResourceResponse forbiddenResponse() {
