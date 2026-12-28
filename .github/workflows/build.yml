@@ -10,6 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      GRADLE_OPTS: -Xmx2g
       KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -27,9 +28,9 @@ jobs:
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-      - run: gradle :app:assembleRelease
+      - run: gradle assembleRelease
       - uses: actions/upload-artifact@v7
         with:
           name: badass-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: build/outputs/apk/release/*.apk
           if-no-files-found: error
