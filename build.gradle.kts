@@ -13,6 +13,9 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -72,4 +75,8 @@ android {
         includeInApk = false
         includeInBundle = false
     }
+}
+
+dependencies {
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
 }
