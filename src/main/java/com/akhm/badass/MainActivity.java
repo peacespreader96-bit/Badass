@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -16,6 +17,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.Gravity;
@@ -49,15 +51,30 @@ import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import com.wireguard.android.backend.GoBackend;
+import com.wireguard.android.backend.Tunnel;
+import com.wireguard.config.Config;
+
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
 
     private static final String HOME_URL = "https://venice.ai/chat/agent";
     private static final int FILE_CHOOSER_RC = 1001;
+    private static final int VPN_PREPARE_RC = 1002;
+    private static final int VPN_IMPORT_RC = 1003;
     private static final long TOOLBAR_HIDE_MS = 3500L;
     private static final int MAX_BLOCKED_REDIRECTS = 2;
     private static final int MAX_RENDER_CRASHES = 2;
@@ -88,6 +105,7 @@ public final class MainActivity extends Activity {
     private LinearLayout toolbar;
     private FrameLayout handle;
     private LinearLayout offlineOverlay;
+    private TextView vpnBtn;
     private WebView webView;
 
     private String lastAllowedUrl = HOME_URL;
@@ -100,6 +118,25 @@ public final class MainActivity extends Activity {
     private int noiseSeed;
     private int chromePatch;
 
+    private GoBackend wgBackend;
+    private final Tunnel wgTunnel = new Tunnel() {
+        @Override
+        public String getName() {
+            return "badass";
+        }
+
+        @Override
+        public void onStateChange(State newState) {
+            boolean up = newState == State.UP;
+            vpnConnected = up;
+            runOnUiThread(() -> updateVpnButton(up));
+        }
+    };
+    private final ExecutorService vpnExec = Executors.newSingleThreadExecutor();
+    private volatile boolean vpnConnected;
+    private int vpnIdx;
+    private Runnable pendingAfterVpnGrant;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable hideToolbarTask = this::hideToolbar;
 
@@ -108,6 +145,8 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         loadOrCreateIdentity();
+        vpnIdx = getSharedPreferences("p", MODE_PRIVATE).getInt("v", 0);
+        wgBackend = new GoBackend(getApplicationContext());
 
         getWindow().getDecorView().setBackgroundColor(Color.BLACK);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -143,6 +182,15 @@ public final class MainActivity extends Activity {
         handler.removeCallbacks(hideToolbarTask);
         cancelPendingUpload();
         updateBackHandler(false);
+        if (isFinishing() && vpnConnected) {
+            vpnExec.execute(() -> {
+                try {
+                    wgBackend.setState(wgTunnel, Tunnel.State.DOWN, null);
+                } catch (Throwable ignored) {
+                }
+            });
+        }
+        vpnExec.shutdown();
         if (webView != null) {
             webContainer.removeView(webView);
             webView.stopLoading();
@@ -165,6 +213,22 @@ public final class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == VPN_PREPARE_RC) {
+            Runnable action = pendingAfterVpnGrant;
+            pendingAfterVpnGrant = null;
+            if (resultCode == RESULT_OK && action != null) {
+                action.run();
+            } else {
+                Toast.makeText(this, "VPN permission denied", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        if (requestCode == VPN_IMPORT_RC) {
+            if (resultCode == RESULT_OK && data != null) {
+                importWgConfigs(data);
+            }
+            return;
+        }
         if (requestCode != FILE_CHOOSER_RC) {
             super.onActivityResult(requestCode, resultCode, data);
             return;
@@ -192,6 +256,176 @@ public final class MainActivity extends Activity {
         cb.onReceiveValue(result);
     }
 
+    // --- Built-in WireGuard VPN ---
+
+    private File wgDir() {
+        File d = new File(getFilesDir(), "wg");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private File[] listWgConfigs() {
+        File[] files = wgDir().listFiles((dir, name) -> name.endsWith(".conf"));
+        if (files == null || files.length == 0) return new File[0];
+        Arrays.sort(files, Comparator.comparing(File::getName));
+        return files;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void openWgConfigPicker() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, VPN_IMPORT_RC);
+        } catch (Throwable ignored) {
+            Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void importWgConfigs(Intent data) {
+        ArrayList<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+
+        int imported = 0;
+        for (Uri u : uris) {
+            try (InputStream in = getContentResolver().openInputStream(u)) {
+                if (in == null) continue;
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+                byte[] raw = bos.toByteArray();
+                // Validate WireGuard config before saving
+                Config.parse(new ByteArrayInputStream(raw));
+                String name = resolveFileName(u);
+                if (!name.endsWith(".conf")) name = name + ".conf";
+                name = name.replaceAll("[^a-zA-Z0-9._-]", "_");
+                try (FileOutputStream out = new FileOutputStream(new File(wgDir(), name))) {
+                    out.write(raw);
+                }
+                imported++;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (imported == 0) {
+            Toast.makeText(this, "Invalid WireGuard .conf file", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Imported " + imported + " VPN config(s)", Toast.LENGTH_SHORT).show();
+        if (!vpnConnected) {
+            connectVpn(false, null);
+        }
+    }
+
+    private String resolveFileName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "wg_" + System.currentTimeMillis() + ".conf";
+    }
+
+    private void toggleVpn() {
+        File[] configs = listWgConfigs();
+        if (configs.length == 0) {
+            Toast.makeText(this, "Pick WireGuard .conf file(s) to import", Toast.LENGTH_SHORT).show();
+            openWgConfigPicker();
+            return;
+        }
+        if (vpnConnected) {
+            disconnectVpn();
+        } else {
+            connectVpn(false, null);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void connectVpn(boolean rotateNext, Runnable onDone) {
+        File[] configs = listWgConfigs();
+        if (configs.length == 0) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        Intent prep = GoBackend.VpnService.prepare(this);
+        if (prep != null) {
+            pendingAfterVpnGrant = () -> connectVpn(rotateNext, onDone);
+            startActivityForResult(prep, VPN_PREPARE_RC);
+            return;
+        }
+
+        if (rotateNext && configs.length > 1) {
+            vpnIdx = (vpnIdx + 1) % configs.length;
+        } else if (vpnIdx < 0 || vpnIdx >= configs.length) {
+            vpnIdx = 0;
+        }
+        getSharedPreferences("p", MODE_PRIVATE).edit().putInt("v", vpnIdx).apply();
+        File target = configs[vpnIdx];
+        String label = target.getName().replace(".conf", "");
+
+        vpnExec.execute(() -> {
+            try {
+                Config cfg;
+                try (FileInputStream fis = new FileInputStream(target)) {
+                    cfg = Config.parse(fis);
+                }
+                if (vpnConnected) {
+                    wgBackend.setState(wgTunnel, Tunnel.State.DOWN, null);
+                }
+                wgBackend.setState(wgTunnel, Tunnel.State.UP, cfg);
+                vpnConnected = true;
+                runOnUiThread(() -> {
+                    updateVpnButton(true);
+                    Toast.makeText(this, "VPN ON · " + label, Toast.LENGTH_SHORT).show();
+                    if (onDone != null) onDone.run();
+                });
+            } catch (Throwable e) {
+                vpnConnected = false;
+                runOnUiThread(() -> {
+                    updateVpnButton(false);
+                    Toast.makeText(this, "VPN failed: " + label, Toast.LENGTH_SHORT).show();
+                    if (onDone != null) onDone.run();
+                });
+            }
+        });
+    }
+
+    private void disconnectVpn() {
+        vpnExec.execute(() -> {
+            try {
+                wgBackend.setState(wgTunnel, Tunnel.State.DOWN, null);
+            } catch (Throwable ignored) {
+            }
+            vpnConnected = false;
+            runOnUiThread(() -> {
+                updateVpnButton(false);
+                Toast.makeText(this, "VPN OFF", Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+
+    private void updateVpnButton(boolean connected) {
+        if (vpnBtn == null) return;
+        vpnBtn.setText(connected ? "VPN ●" : "VPN");
+        vpnBtn.setTextColor(connected ? 0xFF4ADE80 : Color.WHITE);
+    }
+
+    // --- Identity & Spoofing ---
+
     private void loadOrCreateIdentity() {
         SharedPreferences sp = getSharedPreferences("p", MODE_PRIVATE);
         profileIdx = sp.getInt("i", -1);
@@ -218,22 +452,30 @@ public final class MainActivity extends Activity {
                 .apply();
 
         if (notifyAndReload) {
-            CookieManager cm = CookieManager.getInstance();
-            cm.removeAllCookies(null);
-            cm.flush();
-            WebStorage.getInstance().deleteAllData();
-            renderCrashCount = 0;
+            Runnable resetAndLoad = () -> {
+                CookieManager cm = CookieManager.getInstance();
+                cm.removeAllCookies(null);
+                cm.flush();
+                WebStorage.getInstance().deleteAllData();
+                renderCrashCount = 0;
 
-            String[] p = PROFILES[profileIdx];
-            Toast.makeText(this, p[0] + " · Android " + p[1] + " · #" + noiseSeed, Toast.LENGTH_SHORT).show();
-            if (webView == null) {
-                mountWebView(HOME_URL);
+                String[] p = PROFILES[profileIdx];
+                Toast.makeText(this, p[0] + " · Android " + p[1] + " · #" + noiseSeed, Toast.LENGTH_SHORT).show();
+                if (webView == null) {
+                    mountWebView(HOME_URL);
+                } else {
+                    webView.clearCache(true);
+                    webView.clearHistory();
+                    webView.clearFormData();
+                    webView.getSettings().setUserAgentString(buildUserAgent());
+                    webView.loadUrl(HOME_URL);
+                }
+            };
+
+            if (vpnConnected && listWgConfigs().length > 0) {
+                connectVpn(true, resetAndLoad);
             } else {
-                webView.clearCache(true);
-                webView.clearHistory();
-                webView.clearFormData();
-                webView.getSettings().setUserAgentString(buildUserAgent());
-                webView.loadUrl(HOME_URL);
+                resetAndLoad.run();
             }
         }
     }
@@ -275,6 +517,8 @@ public final class MainActivity extends Activity {
                 + "return o.apply(this,arguments);};"
                 + "}catch(e){}})();";
     }
+
+    // --- UI & WebView ---
 
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
@@ -596,6 +840,17 @@ public final class MainActivity extends Activity {
             rollIdentity(true);
             scheduleHideToolbar();
         }));
+        bar.addView(makeDivider());
+        vpnBtn = makeBtn("VPN", true, () -> {
+            toggleVpn();
+            scheduleHideToolbar();
+        });
+        vpnBtn.setOnLongClickListener(v -> {
+            openWgConfigPicker();
+            scheduleHideToolbar();
+            return true;
+        });
+        bar.addView(vpnBtn);
 
         return bar;
     }
@@ -619,7 +874,7 @@ public final class MainActivity extends Activity {
         tv.setGravity(Gravity.CENTER);
         tv.setMinHeight(dp(48));
         tv.setMinWidth(dp(48));
-        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tv.setPadding(dp(12), dp(12), dp(12), dp(12));
         tv.setClickable(true);
         tv.setFocusable(true);
         tv.setOnClickListener(v -> action.run());
