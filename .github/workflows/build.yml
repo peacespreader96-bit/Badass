@@ -5,12 +5,12 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     env:
-      GRADLE_OPTS: -Xmx2g
       KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -21,16 +21,75 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '9.9.4'
-      - if: env.KEYSTORE_BASE64 != ''
+
+      - name: Hand-assemble tiny APK (no Gradle)
         run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-      - run: gradle assembleRelease
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          PLAT=$(ls -d "$ANDROID_HOME/platforms/android-"* | sort -V | tail -n 1)
+          echo "Using build-tools: $BT"
+          echo "Using platform: $PLAT"
+
+          mkdir -p out/cls out/dex out/pkg
+
+          # 1. Compile single-class Java -> bytecode
+          javac --release 8 -cp "$PLAT/android.jar" -d out/cls \
+            src/main/java/com/akhm/badass/MainActivity.java
+
+          # 2. DEX with d8 release mode
+          "$BT/d8" --release --min-api 28 --lib "$PLAT/android.jar" \
+            --output out/dex out/cls/com/akhm/badass/*.class
+
+          # 3. Compile binary AndroidManifest.xml via aapt2
+          "$BT/aapt2" link -o out/raw.apk -I "$PLAT/android.jar" \
+            --manifest src/main/AndroidManifest.xml \
+            --min-sdk-version 28 --target-sdk-version 36
+
+          # 4. Pack with max deflate (-9 -X) and uncompressed 4-byte aligned resources.arsc (Android 11+ requirement)
+          unzip -q out/raw.apk AndroidManifest.xml -d out/pkg
+          unzip -q out/raw.apk resources.arsc -d out/pkg || true
+          cp out/dex/classes.dex out/pkg/
+          (
+            cd out/pkg
+            zip -q -9 -X ../unaligned.apk AndroidManifest.xml classes.dex
+            if [ -f resources.arsc ]; then
+              zip -q -0 -X ../unaligned.apk resources.arsc
+            fi
+          )
+          "$BT/zipalign" -f -p 4 out/unaligned.apk out/aligned.apk
+
+          # 5. Sign (v2 only; uses your keystore secret or generates a tiny ECDSA P-256 key)
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            KS="$RUNNER_TEMP/release.jks"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            KEY_PASS="$KEY_PASSWORD"
+          else
+            KS="$RUNNER_TEMP/ec.jks"
+            KS_PASS="badass"
+            ALIAS="b"
+            KEY_PASS="badass"
+            keytool -genkeypair -v -keystore "$KS" -storepass "$KS_PASS" \
+              -alias "$ALIAS" -keypass "$KEY_PASS" \
+              -keyalg EC -groupname secp256r1 -validity 10000 -dname "CN=B"
+          fi
+
+          "$BT/apksigner" sign \
+            --ks "$KS" --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$ALIAS" --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled false \
+            --v4-signing-enabled false \
+            --out out/badass.apk out/aligned.apk
+
+          "$BT/apksigner" verify --verbose out/badass.apk
+          ls -lh out/badass.apk
+          echo "EXACT APK SIZE: $(stat -c '%s' out/badass.apk) bytes"
+
       - uses: actions/upload-artifact@v7
         with:
           name: badass-apk
-          path: build/outputs/apk/release/*.apk
+          path: out/badass.apk
           if-no-files-found: error
